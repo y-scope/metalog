@@ -166,6 +166,37 @@ async fn verify_archive(backend: &dyn Backend, bucket: &str, path: &str, expecte
     }
 }
 
+/// Records clp-s stores under `member`, its `$_filename`. Query engines select an input's rows
+/// within an archive by that name, rebuilt from the file's metadata row as `<bucket>/<key>`.
+async fn member_records(backend: &dyn Backend, bucket: &str, path: &str, member: &str) -> String {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("archive.clp");
+    let mut reader = backend.get(bucket, path).await.unwrap();
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await.unwrap();
+    tokio::fs::write(&file, data).await.unwrap();
+    let mut escaped = String::new();
+    for ch in member.chars() {
+        if matches!(ch, '\\' | '"' | '*' | '?') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    let output = tokio::process::Command::new(clp::binary())
+        .arg("s")
+        .arg(file)
+        .arg(format!("$_filename: \"{escaped}\""))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[tokio::test]
 async fn real_ir_restart_cleanup_partition_identity_and_retention() {
     let (pool, _db) = setup_db_with_table("consolidate").await;
@@ -652,6 +683,25 @@ async fn minio_real_ir_and_file_chains_upload_read_and_finalize() {
         plan.plan_once().await.unwrap();
         let archive = archive_path(&pool, table).await;
         verify_archive(backend.as_ref(), "archives", &archive, 4).await;
+        // Inputs sharing a key in different buckets stay distinct archive members, named by
+        // their full location rather than a basename that both share.
+        let first = member_records(
+            backend.as_ref(),
+            "archives",
+            &archive,
+            &format!("input-one/{path}"),
+        )
+        .await;
+        let second = member_records(
+            backend.as_ref(),
+            "archives",
+            &archive,
+            &format!("input-two/{path}"),
+        )
+        .await;
+        assert!(first.contains("worker alpha completed 12 items"), "{first}");
+        assert!(second.contains("worker beta failed 1 item"), "{second}");
+        assert_eq!(first.lines().count() + second.lines().count(), 4);
         assert!(!backend.exists("input-one", &path).await.unwrap());
         assert!(!backend.exists("input-two", &path).await.unwrap());
     }

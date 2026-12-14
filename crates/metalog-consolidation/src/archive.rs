@@ -55,6 +55,71 @@ impl ConsolidationPayload {
     }
 }
 
+/// The longest file name component a local filesystem accepts (Linux `NAME_MAX`).
+const NAME_MAX: usize = 255;
+
+/// Names each input is staged under, relative to the scratch input directory.
+///
+/// clp-s records the staged name as the input's archive member (`$_filename`), so this is the
+/// file's identity inside the archive. An input is staged at `<bucket>/<key>`, which query engines
+/// rebuild from the file's metadata row. A location that is not a safe relative path (an empty,
+/// `.` or `..` component, a backslash or NUL, or a component longer than `NAME_MAX`), or one that
+/// another input needs as a directory, keeps the flat `<ordinal>_<basename>` name that earlier
+/// releases used for every input. In practice only native S3 keys take that fallback; the other
+/// backends require canonical keys.
+fn staging_names(inputs: &[(usize, &str, &str)]) -> Result<Vec<String>, ArchiveError> {
+    let nested: Vec<Option<String>> = inputs
+        .iter()
+        .map(|&(_, bucket, key)| nested_name(bucket, key))
+        .collect();
+    let directories: std::collections::HashSet<&str> = nested
+        .iter()
+        .flatten()
+        .flat_map(|name| name.match_indices('/').map(|(end, _)| &name[..end]))
+        .collect();
+    inputs
+        .iter()
+        .zip(&nested)
+        .map(|(&(index, _, key), nested)| match nested {
+            Some(name) if !directories.contains(name.as_str()) => Ok(name.clone()),
+            _ => {
+                let name = flat_name(index, key)?;
+                if directories.contains(name.as_str()) {
+                    return Err(ArchiveError::Invalid(format!(
+                        "staged input {name} would replace a bucket directory"
+                    )));
+                }
+                Ok(name)
+            }
+        })
+        .collect()
+}
+
+fn nested_name(bucket: &str, key: &str) -> Option<String> {
+    let usable = |part: &str| {
+        !part.is_empty()
+            && part.len() <= NAME_MAX
+            && !matches!(part, "." | "..")
+            && !part.contains(['/', '\\', '\0'])
+    };
+    (usable(bucket) && key.split('/').all(usable)).then(|| format!("{bucket}/{key}"))
+}
+
+fn flat_name(index: usize, key: &str) -> Result<String, ArchiveError> {
+    let basename = key
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ArchiveError::Invalid("missing input filename".into()))?;
+    // S3 keys can have components longer than a filesystem's NAME_MAX.
+    // Keep the suffix/extension and use the ordinal for uniqueness.
+    let mut start = basename.len().saturating_sub(240);
+    while !basename.is_char_boundary(start) {
+        start += 1;
+    }
+    Ok(format!("{index:04}_{}", &basename[start..]))
+}
+
 pub struct ArchiveCreator {
     storage: Arc<Registry>,
     binary: PathBuf,
@@ -105,31 +170,31 @@ impl ArchiveCreator {
         let output_dir = temp.path().join("output");
         tokio::fs::create_dir(&input_dir).await?;
         tokio::fs::create_dir(&output_dir).await?;
-        let mut total = 0;
         let mut seen = std::collections::HashSet::new();
+        let mut inputs = Vec::new();
         for (index, path) in input.ir_paths.iter().enumerate() {
             let bucket = input.bucket(index);
-            if !seen.insert((bucket, path)) {
+            if !seen.insert((bucket, path.as_str())) {
                 continue;
             }
             self.storage
                 .validate_location(&input.ir_backend, bucket, path)?;
-            let basename = path
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| ArchiveError::Invalid("missing input filename".into()))?;
-            // S3 keys can have components longer than a filesystem's NAME_MAX.
-            // Keep the suffix/extension and use the ordinal for uniqueness.
-            let mut start = basename.len().saturating_sub(240);
-            while !basename.is_char_boundary(start) {
-                start += 1;
+            inputs.push((index, bucket, path.as_str()));
+        }
+        let names = staging_names(&inputs)?;
+        let mut total = 0;
+        for (&(_, bucket, path), name) in inputs.iter().zip(&names) {
+            let staged = input_dir.join(name);
+            if let Some(parent) = staged.parent() {
+                tokio::fs::create_dir_all(parent).await?;
             }
-            let basename = &basename[start..];
             let reader = source.get(bucket, path).await?;
             let mut reader = reader.take(MAX_INPUT_BYTES - total + 1);
-            let mut output =
-                tokio::fs::File::create(input_dir.join(format!("{index:04}_{basename}"))).await?;
+            let mut output = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged)
+                .await?;
             total += tokio::io::copy(&mut reader, &mut output).await?;
             if total > MAX_INPUT_BYTES {
                 return Err(ArchiveError::Invalid(
@@ -198,5 +263,77 @@ impl ArchiveCreator {
             error: String::new(),
             created_at: metalog_timeutil::epoch_nanos(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(inputs: &[(usize, &str, &str)]) -> Vec<String> {
+        staging_names(inputs).unwrap()
+    }
+
+    #[test]
+    fn inputs_are_staged_at_bucket_and_key() {
+        let long = format!("{}.jsonl", "日本語".repeat(27) + &"x".repeat(5));
+        assert_eq!(long.len(), NAME_MAX - 1);
+        assert_eq!(
+            names(&[
+                (0, "input-one", "logs/host-a/app.log"),
+                (1, "input-two", "logs/host-a/app.log"),
+                (2, "input-one", &long),
+            ]),
+            [
+                "input-one/logs/host-a/app.log".to_owned(),
+                "input-two/logs/host-a/app.log".to_owned(),
+                format!("input-one/{long}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsafe_locations_keep_the_flat_name() {
+        let long = "y".repeat(NAME_MAX + 1);
+        assert_eq!(
+            names(&[
+                (0, "bucket", "/abs/app.log"),
+                (1, "bucket", "a//app.log"),
+                (2, "bucket", "a/./app.log"),
+                (3, "bucket", "../app.log"),
+                (4, "bucket", "a\\b.log"),
+                (5, "", "app.log"),
+                (6, "bucket", &format!("dir/{long}")),
+            ]),
+            [
+                "0000_app.log".to_owned(),
+                "0001_app.log".to_owned(),
+                "0002_app.log".to_owned(),
+                "0003_app.log".to_owned(),
+                "0004_a\\b.log".to_owned(),
+                "0005_app.log".to_owned(),
+                format!("0006_{}", &long[long.len() - 240..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_another_input_uses_as_a_directory_keeps_the_flat_name() {
+        assert_eq!(
+            names(&[(0, "bucket", "logs/app"), (1, "bucket", "logs/app/part-1")]),
+            ["0000_app", "bucket/logs/app/part-1"]
+        );
+    }
+
+    #[test]
+    fn a_flat_name_cannot_replace_a_bucket_directory() {
+        let error = staging_names(&[(0, "bucket", "a//0001_x"), (1, "0000_0001_x", "y")]);
+        assert!(matches!(error, Err(ArchiveError::Invalid(_))), "{error:?}");
+    }
+
+    #[test]
+    fn a_key_without_a_basename_is_rejected() {
+        let error = staging_names(&[(0, "bucket", "logs/")]);
+        assert!(matches!(error, Err(ArchiveError::Invalid(_))), "{error:?}");
     }
 }
